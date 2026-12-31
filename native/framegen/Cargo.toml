@@ -1,0 +1,19 @@
+[package]
+name = "framegen"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "framegen"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+libloading = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+strip = true
