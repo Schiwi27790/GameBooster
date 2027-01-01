@@ -3,7 +3,12 @@
 Living document for any AI agent (or human) picking this repo up. Read this before changing
 frame generation or Shizuku code. Update it after every significant change.
 
-**Last updated:** 2027-01-01 · version 1.0.0 (versionCode 1) · branch `main`
+**Last updated:** 2027-01-01 · version 1.1.0 (versionCode 2) · branch `main`
+
+> Release policy: **every published build bumps `versionCode`/`versionName` and gets a NEW
+> release tag** (v1.0.0 → v1.1.0 → …). Re-uploading to the same tag/asset name leaves the
+> download URL unchanged, and browsers serve the cached old APK — the user then unknowingly
+> runs the previous build (this happened once already).
 
 ---
 
