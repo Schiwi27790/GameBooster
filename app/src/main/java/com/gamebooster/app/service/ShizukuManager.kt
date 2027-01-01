@@ -9,7 +9,11 @@ import com.gamebooster.app.data.ShellResult
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Runs shell commands with the ADB/shell identity (uid 2000) through Shizuku.
@@ -265,21 +269,43 @@ class ShizukuManager(private val context: Context) {
             outReader.start()
             errReader.start()
 
-            val finished = try {
-                process.waitFor(timeoutSec, TimeUnit.SECONDS)
-            } catch (_: Throwable) {
-                false
+            // Wait with the BLOCKING waitFor() on a helper thread and our own
+            // timeout. Shizuku's remote process only implements waitFor(); the
+            // java.lang.Process waitFor(timeout, unit) default polls
+            // exitValue() across the binder, which throws for a still-running
+            // child — that failed every command within milliseconds and killed
+            // the child before it could produce any output.
+            var finished = false
+            var waitError: String? = null
+            val waitExecutor = Executors.newSingleThreadExecutor()
+            try {
+                val future = waitExecutor.submit(Callable { process.waitFor() })
+                try {
+                    future.get(timeoutSec, TimeUnit.SECONDS)
+                    finished = true
+                } catch (e: TimeoutException) {
+                    // keep default timeout handling below
+                } catch (e: ExecutionException) {
+                    waitError = e.cause?.let { "${it.javaClass.simpleName}: ${it.message}" }
+                        ?: "waitFor failed"
+                } catch (e: InterruptedException) {
+                    waitError = "interrupted"
+                }
+            } finally {
+                waitExecutor.shutdownNow()
             }
             if (!finished) {
                 try { process.destroy() } catch (_: Throwable) {}
-                try { process.waitFor(1, TimeUnit.SECONDS) } catch (_: Throwable) {}
             }
             try { outReader.join(1000) } catch (_: Throwable) {}
             try { errReader.join(1000) } catch (_: Throwable) {}
             val code = try {
-                if (finished) process.exitValue() else -2
+                if (finished) process.exitValue() else if (waitError != null) -3 else -2
             } catch (_: Throwable) {
                 -2
+            }
+            if (!finished && err.isBlank()) {
+                err.append(waitError ?: "timed out after ${timeoutSec}s (remote process destroyed)")
             }
             ShellResult(code, out.toString(), err.toString())
         } catch (t: Throwable) {

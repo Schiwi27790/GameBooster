@@ -265,10 +265,10 @@ fun FrameGenScreen(
             SectionTitle("Capture resolution")
             ChipRow {
                 listOf(
-                    960 to "960p",
-                    1080 to "1080p",
-                    1280 to "1280p",
-                    1440 to "1440p"
+                    1280 to "1280",
+                    1600 to "1600",
+                    1920 to "1920",
+                    2400 to "2400"
                 ).forEach { (value, label) ->
                     SelectChip(
                         label = label,
@@ -279,7 +279,7 @@ fun FrameGenScreen(
                 }
             }
             Text(
-                text = "Long side of the captured frame. Lower values are faster and cooler; higher values are sharper.",
+                text = "Long side of the captured frame in pixels — the engine upscales this to the full screen, so higher is sharper. 1920 balances quality and speed on flagship GPUs; 1280 looks soft on high-res panels.",
                 color = TextDim,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
@@ -306,6 +306,7 @@ fun FrameGenScreen(
                     "What to expect:\n" +
                     "• Perceived smoothness can go up, but the game's real logic FPS is unchanged.\n" +
                     "• Adds roughly one frame of latency and extra GPU load/heat.\n" +
+                    "• The fullscreen overlay replaces the game's own output; touch pass-through is unlocked automatically via Shizuku when Frame Gen starts (or by the 120 FPS preset). Without it, HyperOS may block touches.\n" +
                     "• Fast UI text and fine particles may shimmer or smear.\n" +
                     "• Some multiplayer games treat screen overlays or capture as suspicious — check the game's rules before using it online.\n" +
                     "• HDR/DRM content will appear black while captured; stop frame gen when watching protected video.",

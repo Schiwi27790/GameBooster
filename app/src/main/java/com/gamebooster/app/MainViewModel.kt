@@ -91,6 +91,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     init {
+        // Probe the native library at startup so the Frame Gen tab shows the
+        // real engine version instead of "not loaded" before the first run.
+        FrameGenState.engineVersion.value = nativeLibraryVersion()
+
         shizuku.registerListeners(
             onReady = {
                 refreshShizuku(requestIfMissing = true)
@@ -888,6 +892,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun startFrameGen(resultCode: Int, resultData: Intent) {
         val s = _state.value.settings
         val mult = s.interpolationMode.effectiveMultiplier(s.customMultiplier)
+        // Best effort: unlock HyperOS's obscuring-opacity touch cap so the
+        // opaque fullscreen frame-gen overlay doesn't swallow game touches.
+        viewModelScope.launch(Dispatchers.IO) {
+            if (shizuku.hasPermission()) {
+                val res = shizuku.setOverlayTouchPassThrough(true)
+                appendLog(describe("Frame Gen · overlay touch pass-through", res))
+            } else {
+                appendLog(
+                    "Frame Gen · overlay touch pass-through not set (Shizuku permission missing) — " +
+                        "HyperOS may block game touches while the overlay is up"
+                )
+            }
+        }
         try {
             val intent = FrameGenService.startIntent(
                 context = appContext,
@@ -916,6 +933,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             appendLog("Frame gen stop requested")
         } catch (t: Throwable) {
             appendLog("Could not stop frame gen: ${t.message}")
+        }
+        // Restore HyperOS's default obscuring-opacity cap.
+        viewModelScope.launch(Dispatchers.IO) {
+            if (shizuku.hasPermission()) {
+                val res = shizuku.setOverlayTouchPassThrough(false)
+                appendLog(describe("Frame Gen · overlay touch pass-through reset", res))
+            }
         }
     }
 

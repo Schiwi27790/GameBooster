@@ -20,7 +20,7 @@ data class AppSettings(
     val interpolationMode: InterpolationMode = InterpolationMode.X2,
     val customMultiplier: Float = 2.5f,
     val targetFps: Int = 120,
-    val captureLongSide: Int = 1280,
+    val captureLongSide: Int = 1920,
     val strength: Float = 1.0f,
     val showAllApps: Boolean = false
 )
@@ -46,7 +46,7 @@ class AppPrefs(private val context: Context) {
             }.getOrDefault(InterpolationMode.X2),
             customMultiplier = (p[Keys.CUSTOM_MULT] ?: 2.5f).coerceIn(1.5f, 4f),
             targetFps = p[Keys.TARGET_FPS] ?: 120,
-            captureLongSide = p[Keys.CAPTURE_LONG] ?: 1280,
+            captureLongSide = p[Keys.CAPTURE_LONG] ?: 1920,
             strength = p[Keys.STRENGTH] ?: 1.0f,
             showAllApps = p[Keys.SHOW_ALL] ?: false
         )

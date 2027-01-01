@@ -356,6 +356,34 @@ class FrameGenService : Service() {
         )
     }
 
+    /**
+     * Rebuilds only the capture surface after a rotation. Android 14+ (this
+     * HyperOS build included) forbids creating a second VirtualDisplay from
+     * the same MediaProjection instance, so resize the existing display and
+     * swap in a fresh ImageReader surface instead.
+     */
+    private fun rebuildCapturePipeline() {
+        val handler = frameHandler ?: throw IllegalStateException("Frame handler not ready")
+        val display = virtualDisplay ?: throw IllegalStateException("Virtual display lost")
+        try { display.setSurface(null) } catch (_: Throwable) {}
+        try { imageReader?.close() } catch (_: Throwable) {}
+        imageReader = null
+
+        val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 3)
+        reader.setOnImageAvailableListener({ r -> onFrameAvailable(r) }, handler)
+        imageReader = reader
+
+        val dpi = resources.displayMetrics.densityDpi
+        try {
+            display.resize(captureW, captureH, dpi)
+            display.setSurface(reader.surface)
+        } catch (t: Throwable) {
+            try { reader.close() } catch (_: Throwable) {}
+            imageReader = null
+            throw t
+        }
+    }
+
     private fun registerDisplayListener() {
         val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         displayManager = dm
@@ -375,7 +403,7 @@ class FrameGenService : Service() {
         lastRotation = rotation
         val (newW, newH) = computeCaptureSize(captureMaxLongSide)
         if (newW == captureW && newH == captureH) return
-        val projection = mediaProjection ?: return
+        if (mediaProjection == null) return
         // Destroy the old native engine before changing capture size so stale
         // frames are never pushed with mismatched dimensions.
         synchronized(nativeLock) {
@@ -398,10 +426,12 @@ class FrameGenService : Service() {
             lastPresentNs = 0L
         }
         try {
-            setupCapturePipeline(projection)
+            rebuildCapturePipeline()
             addOverlay()
         } catch (t: Throwable) {
-            recordError("Rotation rebuild failed: ${t.message ?: t.javaClass.simpleName}")
+            // The capture pipeline is unusable after a failed rebuild — stop
+            // cleanly instead of presenting a frozen engine.
+            fail("Rotation rebuild failed: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 

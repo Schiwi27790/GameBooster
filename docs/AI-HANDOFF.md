@@ -131,6 +131,33 @@ after a rotation rebuild are skipped).
 `paceLock`. **Fix:** gate-check and commit under `paceLock`. `handleDisplayChange()` now also
 resets all pace state (frameSeq, lastSourceNs, rendered-seq, present time) after a rebuild.
 
+### Update 2027-01-01, build 2 — three more fixes from on-device testing
+
+1. **`Rotation rebuild failed: … createVirtualDisplay multiple times on the same instance`**
+   Android 14+ (this HyperOS/Android 17 build) throws if `MediaProjection.createVirtualDisplay()`
+   is called twice on one projection. Rotation rebuild now uses
+   `VirtualDisplay.resize(w, h, dpi)` + `setSurface()` with a fresh `ImageReader`
+   (`rebuildCapturePipeline()`); `createVirtualDisplay` happens exactly once per session.
+   If the rebuild throws, the service `fail()`s cleanly (capture pipeline would be dead anyway).
+2. **Shizuku shell always failed fast with exit `-2` and empty streams.**
+   Root cause: `ShizukuRemoteProcess` (Shizuku-API) only implements **blocking** `waitFor()`.
+   Our code called `process.waitFor(timeout, unit)` — the `java.lang.Process` default —
+   which **polls `exitValue()`** in a loop, and that throws across the binder for a
+   still-running child. Every command failed within milliseconds and we destroyed the child
+   before it flushed output → `-2`, empty stdout/stderr. Fix: run blocking `waitFor()` on a
+   single-thread executor with `Future.get(timeout)`; exit `-2` = timeout, `-3` = wait error
+   (cause surfaced into stderr); destroy the child on timeout. Device report before the fix:
+   binder/permission/provider all healthy (`pingBinder=true`, `checkSelfPermission=0`,
+   `getUid=2000`) but every shell call `-2` in ~1s intervals.
+3. **Overlay blocked touches + blurry output.** The fullscreen opaque overlay trips HyperOS's
+   touch-obscuring cap (`maximum_obscuring_opacity_for_touch`, default 0.8). Frame Gen start
+   now applies `setOverlayTouchPassThrough(true)` via Shizuku (best-effort, logged) and resets
+   it on stop. Capture resolution default raised 1280 → 1920 (chips 1280/1600/1920/2400,
+   long-side pixels, not "p" values) — 1280 upscaled to a 2772-wide panel was the blur.
+
+`VirtualDisplay.resize()` is API 21+ and documented as the way to adapt without recreating;
+`MediaProjection#setRotation` (API 36+) is an alternative not used here.
+
 ### Remaining known risks / next steps
 
 - **No on-device verification yet of the landscape fix** — needs the user to install the new
