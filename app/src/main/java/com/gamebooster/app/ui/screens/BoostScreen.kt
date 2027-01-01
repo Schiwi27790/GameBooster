@@ -1,7 +1,10 @@
 package com.gamebooster.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +36,7 @@ import com.gamebooster.app.ui.components.ChipRow
 import com.gamebooster.app.ui.components.GhostButton
 import com.gamebooster.app.ui.components.GlassCard
 import com.gamebooster.app.ui.components.InfoLine
+import com.gamebooster.app.ui.components.MonoBlock
 import com.gamebooster.app.ui.components.PageHeader
 import com.gamebooster.app.ui.components.PrimaryButton
 import com.gamebooster.app.ui.components.SectionTitle
@@ -52,6 +56,7 @@ fun BoostScreen(
     viewModel: MainViewModel
 ) {
     val context = LocalContext.current
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
     val scroll = rememberScrollState()
     Column(
         modifier = Modifier
@@ -264,6 +269,74 @@ fun BoostScreen(
                         )
                     }
                 }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // ---- Shizuku diagnostics ----
+        GlassCard(accent = NeonCyan) {
+            SectionTitle("Shizuku diagnostics")
+            InfoLine("Installed app", state.shizukuInstalledVersion.ifBlank { "—" })
+            MonoBlock(
+                buildString {
+                    appendLine("Binder: ${state.shizukuBinderDiag.ifBlank { "—" }}")
+                    appendLine("Permission: ${state.shizukuPermissionDiag.ifBlank { "—" }}")
+                    appendLine("API: ${state.shizukuApiDiag.ifBlank { "—" }}")
+                    appendLine("Provider: ${state.shizukuProviderDiag.ifBlank { "—" }}")
+                    append("Last permission request error: ${state.shizukuPermissionError ?: "none"}")
+                }
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostButton(
+                    text = "Test shell",
+                    onClick = { viewModel.runShellTest() },
+                    enabled = !state.diagnosticBusy,
+                    modifier = Modifier.weight(1f)
+                )
+                GhostButton(
+                    text = "Direct shell",
+                    onClick = { viewModel.runDirectShell() },
+                    enabled = !state.diagnosticBusy,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton(
+                    text = if (state.diagnosticBusy) "Running diagnostic…" else "Generate diagnostic",
+                    onClick = { viewModel.generateDiagnostic() },
+                    enabled = !state.diagnosticBusy,
+                    modifier = Modifier.weight(1f)
+                )
+                GhostButton(
+                    text = "Copy report",
+                    onClick = {
+                        val report = state.diagnosticReport
+                        if (report.isNotEmpty() && clipboard != null) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("GameBooster diagnostic", report))
+                            Toast.makeText(context, "Diagnostic report copied", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    enabled = state.diagnosticReport.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            state.shellTestResult?.let {
+                Spacer(Modifier.height(8.dp))
+                Text("TEST SHELL", color = NeonGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                MonoBlock(it)
+            }
+            state.directShellResult?.let {
+                Spacer(Modifier.height(8.dp))
+                Text("DIRECT SHELL", color = NeonGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                MonoBlock(it)
+            }
+            if (state.diagnosticReport.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("FULL DIAGNOSTIC REPORT", color = NeonGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                MonoBlock(state.diagnosticReport)
             }
         }
 

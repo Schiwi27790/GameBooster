@@ -33,18 +33,20 @@
         android:theme="@style/Theme.GameBooster"
         tools:targetApi="34">
 
-        <!-- Shizuku Provider - required for Shizuku API to work -->
+        <!-- Shizuku Provider - required for Shizuku API to work.
+             Authority MUST be ${applicationId}.shizuku and the permission must
+             be one granted to shell (INTERACT_ACROSS_USERS_FULL), per
+             ShizukuProvider's attachInfo / sendBinder contract. -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku-provider"
+            android:authorities="${applicationId}.shizuku"
             android:exported="true"
-            android:grantUriPermissions="true"
-            android:permission="moe.shizuku.manager.permission.API_V23" />
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

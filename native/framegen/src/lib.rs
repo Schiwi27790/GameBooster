@@ -801,6 +801,17 @@ unsafe fn create_frame_gen(
         }
     }
 
+    // Prefer IDENTITY: the SurfaceView is already sized to the current display
+    // orientation, so unrotated fullscreen rendering is correct. Using
+    // current_transform without pre-rotating the shader output can present
+    // rotated/vertical frames on rotated surfaces.
+    let pre_transform =
+        if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            caps.current_transform
+        };
+
     let swapchain_info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(image_count)
@@ -810,7 +821,7 @@ unsafe fn create_frame_gen(
         .image_array_layers(1)
         .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .pre_transform(caps.current_transform)
+        .pre_transform(pre_transform)
         .composite_alpha(composite_alpha)
         .present_mode(present_mode)
         .clipped(true);

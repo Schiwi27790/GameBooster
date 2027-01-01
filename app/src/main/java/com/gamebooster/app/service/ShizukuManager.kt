@@ -1,6 +1,8 @@
 package com.gamebooster.app.service
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.gamebooster.app.data.ShellResult
@@ -19,6 +21,10 @@ class ShizukuManager(private val context: Context) {
 
     private val statePrefs = context.getSharedPreferences("gamebooster_tuning_state", Context.MODE_PRIVATE)
 
+    private fun appendLog(msg: String) {
+        android.util.Log.d("ShizukuManager", msg)
+    }
+
     /**
      * Game package currently overridden through the HyperOS joyose broadcast.
      * Persisted so a reset after an app/process restart can still release the
@@ -33,6 +39,9 @@ class ShizukuManager(private val context: Context) {
     private var binderReceivedListener: Shizuku.OnBinderReceivedListener? = null
     private var binderDeadListener: Shizuku.OnBinderDeadListener? = null
     private var permissionListener: Shizuku.OnRequestPermissionResultListener? = null
+
+    var lastPermissionRequestError: String? = null
+        private set
 
     private val newProcessMethod by lazy {
         Shizuku::class.java.getDeclaredMethod(
@@ -56,11 +65,16 @@ class ShizukuManager(private val context: Context) {
     }
 
     fun requestPermission() {
+        lastPermissionRequestError = null
         try {
-            if (isBinderAlive()) {
-                Shizuku.requestPermission(REQUEST_CODE)
+            if (!isBinderAlive()) {
+                lastPermissionRequestError = "binder offline"
+                return
             }
-        } catch (_: Throwable) {
+            Shizuku.requestPermission(REQUEST_CODE)
+        } catch (t: Throwable) {
+            lastPermissionRequestError = "${t.javaClass.simpleName}: ${t.message}"
+            appendLog("requestPermission failed: $lastPermissionRequestError")
         }
     }
 
@@ -114,21 +128,115 @@ class ShizukuManager(private val context: Context) {
         -1
     }
 
+    // ---- Diagnostics ----
+
+    fun installedVersion(): String {
+        return try {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(SHIZUKU_PKG, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(SHIZUKU_PKG, 0)
+            }
+            "${info.versionName} (${info.longVersionCode})"
+        } catch (t: Throwable) {
+            "not found (${t.javaClass.simpleName})"
+        }
+    }
+
+    fun binderDiagnostic(): String = try {
+        "pingBinder=${Shizuku.pingBinder()}"
+    } catch (t: Throwable) {
+        "pingBinder threw ${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    fun permissionDiagnostic(): String = try {
+        val code = Shizuku.checkSelfPermission()
+        "checkSelfPermission=$code (${if (code == 0) "GRANTED" else "DENIED"})"
+    } catch (t: Throwable) {
+        "checkSelfPermission threw ${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    fun apiDiagnostic(): String {
+        if (!isBinderAlive()) return "binder offline"
+        val v = try {
+            "getVersion=${Shizuku.getVersion()}"
+        } catch (t: Throwable) {
+            "getVersion threw ${t.javaClass.simpleName}: ${t.message}"
+        }
+        val u = try {
+            "getUid=${Shizuku.getUid()}"
+        } catch (t: Throwable) {
+            "getUid threw ${t.javaClass.simpleName}: ${t.message}"
+        }
+        return "$v $u"
+    }
+
+    /**
+     * Reads the provider entry actually merged into our installed APK, so a
+     * wrong authority/permission is visible without adb or aapt.
+     */
+    fun providerDiagnostic(): String {
+        return try {
+            val pm = context.packageManager
+            val expected = "${context.packageName}.shizuku"
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, PackageManager.GET_PROVIDERS)
+            }
+            val provider = info.providers?.firstOrNull { it.authority == expected }
+            if (provider == null) {
+                val found = info.providers?.joinToString(",") { it.authority ?: "?" } ?: "none"
+                "expected=$expected missing; declared=$found"
+            } else {
+                "authority=${provider.authority} exported=${provider.exported} " +
+                    "readPermission=${provider.readPermission ?: "none"} " +
+                    "writePermission=${provider.writePermission ?: "none"} " +
+                    "multiprocess=${provider.multiprocess}"
+            }
+        } catch (t: Throwable) {
+            "provider lookup threw ${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+
+    /** Runs a simple shell probe through Shizuku, bypassing permission gating. */
+    fun shellTest(): ShellResult =
+        exec("echo shell_ok; id; getprop ro.build.version.release", timeoutSec = 8)
+
+    /** Runs a second shell probe with raw output for diagnostics. */
+    fun directShell(): ShellResult =
+        exec("echo direct_ok; id; settings get system peak_refresh_rate", timeoutSec = 8)
+
     /**
      * Execute one shell command through Shizuku.
      * Blocks; call from Dispatchers.IO.
      */
     fun exec(command: String, timeoutSec: Long = 12): ShellResult {
-        if (!hasPermission()) {
-            return ShellResult(-1, "", "Shizuku permission not granted")
-        }
+        appendLog("exec: $command")
+        // Don't return early on permission check - try anyway for diagnostics
         return try {
-            val process = newProcessMethod.invoke(
-                null,
-                arrayOf("sh", "-c", command),
-                null,
-                null
-            ) as? Process ?: return ShellResult(-1, "", "newProcess returned null")
+            val process = try {
+                newProcessMethod.invoke(
+                    null,
+                    arrayOf("sh", "-c", command),
+                    null,
+                    null
+                ) as? Process
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                val cause = e.cause?.message ?: e.cause?.javaClass?.simpleName ?: "InvocationTargetException"
+                appendLog("exec: newProcess InvocationTargetException: $cause")
+                return ShellResult(-1, "", "newProcess InvocationTargetException: $cause")
+            } catch (e: Throwable) {
+                appendLog("exec: newProcess reflection error: ${e.javaClass.simpleName}: ${e.message}")
+                return ShellResult(-1, "", "newProcess reflection error: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            process ?: return ShellResult(-1, "", "newProcess returned null")
 
             val out = StringBuilder()
             val err = StringBuilder()
@@ -414,6 +522,7 @@ class ShizukuManager(private val context: Context) {
     companion object {
         const val REQUEST_CODE = 4242
         const val APP_PACKAGE = "com.gamebooster.app"
+        const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
         const val PREFS_NAME = "gamebooster_tuning_state"
         const val KEY_JOYOSE_PKG = "joyose_pkg"
         private val VALID_FPS = setOf(30, 36, 40, 45, 48, 60, 72, 90, 120, 144)

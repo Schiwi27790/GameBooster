@@ -61,7 +61,17 @@ data class UiState(
     val frameGenError: String? = null,
     val frameGenVersion: String = "not loaded",
     val frameGenMultiplier: Float = 2f,
-    val preset120Active: Boolean = false
+    val preset120Active: Boolean = false,
+    val shizukuInstalledVersion: String = "—",
+    val shizukuApiDiag: String = "—",
+    val shizukuBinderDiag: String = "—",
+    val shizukuPermissionDiag: String = "—",
+    val shizukuProviderDiag: String = "—",
+    val shizukuPermissionError: String? = null,
+    val shellTestResult: String? = null,
+    val directShellResult: String? = null,
+    val diagnosticReport: String = "",
+    val diagnosticBusy: Boolean = false
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -183,6 +193,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val granted = alive && shizuku.hasPermission()
             val version = if (alive) shizuku.version() else "—"
             val uid = if (alive) shizuku.uid() else -1
+            val installedVersion = shizuku.installedVersion()
+            val binderDiag = shizuku.binderDiagnostic()
+            val permissionDiag = shizuku.permissionDiagnostic()
+            val apiDiag = shizuku.apiDiagnostic()
+            val providerDiag = shizuku.providerDiagnostic()
+            val permissionError = shizuku.lastPermissionRequestError
             withContext(Dispatchers.Main) {
                 _state.update {
                     it.copy(
@@ -190,13 +206,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         shizukuBinderAlive = alive,
                         shizukuGranted = granted,
                         shizukuVersion = version,
-                        shizukuUid = uid
+                        shizukuUid = uid,
+                        shizukuInstalledVersion = installedVersion,
+                        shizukuBinderDiag = binderDiag,
+                        shizukuPermissionDiag = permissionDiag,
+                        shizukuApiDiag = apiDiag,
+                        shizukuProviderDiag = providerDiag,
+                        shizukuPermissionError = permissionError
                     )
                 }
             }
             if (alive && !granted && requestIfMissing) {
                 withContext(Dispatchers.Main) {
                     shizuku.requestPermission()
+                    _state.update { it.copy(shizukuPermissionError = shizuku.lastPermissionRequestError) }
                 }
             }
         }
@@ -205,6 +228,215 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun requestShizukuPermission() {
         refreshShizuku(requestIfMissing = true)
     }
+
+    // ---- Shizuku diagnostics ----
+
+    private fun formatShellResult(res: ShellResult): String {
+        val out = res.output.trim().ifEmpty { "(empty)" }
+        val err = res.error.trim().ifEmpty { "(empty)" }
+        return "Exit: ${res.exitCode}\nSTDOUT:\n$out\nSTDERR:\n$err"
+    }
+
+    fun runShellTest() {
+        _state.update { it.copy(shellTestResult = "Running…", diagnosticBusy = true) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { shizuku.shellTest() }
+            val text = formatShellResult(res)
+            _state.update { it.copy(shellTestResult = text, diagnosticBusy = false) }
+            val uidLine = res.output.lines().getOrNull(1)?.trim().orEmpty()
+            if (res.exitCode == 0) {
+                appendLog("Shell test OK${if (uidLine.isNotBlank()) " · $uidLine" else ""}")
+            } else {
+                val err = res.error.trim().lines().firstOrNull().orEmpty().ifBlank { "no stderr" }
+                appendLog("Shell test failed (exit ${res.exitCode}): $err")
+            }
+            refreshShizuku(requestIfMissing = false)
+        }
+    }
+
+    fun runDirectShell() {
+        _state.update { it.copy(directShellResult = "Running…", diagnosticBusy = true) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { shizuku.directShell() }
+            val text = formatShellResult(res)
+            _state.update { it.copy(directShellResult = text, diagnosticBusy = false) }
+            val uidLine = res.output.lines().getOrNull(1)?.trim().orEmpty()
+            if (res.exitCode == 0) {
+                appendLog("Direct shell OK${if (uidLine.isNotBlank()) " · $uidLine" else ""}")
+            } else {
+                val err = res.error.trim().lines().firstOrNull().orEmpty().ifBlank { "no stderr" }
+                appendLog("Direct shell failed (exit ${res.exitCode}): $err")
+            }
+            refreshShizuku(requestIfMissing = false)
+        }
+    }
+
+    private fun appVersionLabel(): String {
+        return try {
+            val pm = appContext.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(appContext.packageName, 0)
+            }
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+            "${info.versionName} ($code)"
+        } catch (t: Throwable) {
+            "unknown (${t.javaClass.simpleName})"
+        }
+    }
+
+    fun generateDiagnostic() {
+        _state.update {
+            it.copy(
+                diagnosticBusy = true,
+                shellTestResult = "Running…",
+                directShellResult = "Running…"
+            )
+        }
+        viewModelScope.launch {
+            val s = _state.value
+            val bundle = withContext(Dispatchers.IO) {
+                val alive = shizuku.isBinderAlive()
+                val installedVersion = shizuku.installedVersion()
+                val binderDiag = shizuku.binderDiagnostic()
+                val permissionDiag = shizuku.permissionDiagnostic()
+                val apiDiag = shizuku.apiDiagnostic()
+                val providerDiag = shizuku.providerDiagnostic()
+                val permissionError = shizuku.lastPermissionRequestError
+                val shellTest = shizuku.shellTest()
+                val directShell = shizuku.directShell()
+                val refreshReadback = if (alive) {
+                    try {
+                        shizuku.refreshReadback()
+                    } catch (t: Throwable) {
+                        "readback threw ${t.javaClass.simpleName}: ${t.message}"
+                    }
+                } else {
+                    "skipped (binder offline)"
+                }
+                DiagBundle(
+                    alive = alive,
+                    installedVersion = installedVersion,
+                    binderDiag = binderDiag,
+                    permissionDiag = permissionDiag,
+                    apiDiag = apiDiag,
+                    providerDiag = providerDiag,
+                    permissionError = permissionError,
+                    shellTest = shellTest,
+                    directShell = directShell,
+                    refreshReadback = refreshReadback
+                )
+            }
+            val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            val device = s.device
+            val abis = try {
+                Build.SUPPORTED_ABIS.joinToString(",")
+            } catch (_: Throwable) {
+                "unknown"
+            }
+            val joyose = tuningPrefs.getString(ShizukuManager.KEY_JOYOSE_PKG, "").orEmpty()
+            val presetActive = tuningPrefs.getBoolean(KEY_PRESET_ACTIVE, false)
+            val presetSideEffects = tuningPrefs.getBoolean(KEY_PRESET_SIDE_EFFECTS, false)
+            val report = buildString {
+                appendLine("=== GameBooster diagnostic report ===")
+                appendLine("Time: $time")
+                appendLine("App: ${appContext.packageName} ${appVersionLabel()}")
+                appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${device.deviceModel})")
+                appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+                appendLine("ABIs: $abis")
+                appendLine(
+                    "Display: ${device.refreshRate.toInt()} Hz current · " +
+                        "${device.peakRefreshRate.toInt()} Hz peak · modes=${device.supportedRates.joinToString(",")}"
+                )
+                appendLine(
+                    "Battery: ${device.batteryLevel}% ${if (device.charging) "charging" else "discharging"} · " +
+                        "${String.format(Locale.US, "%.1f", device.batteryTempC)}°C"
+                )
+                appendLine(
+                    "FrameGen: running=${s.frameGenRunning} status=${s.frameGenStatus} " +
+                        "version=${s.frameGenVersion} multiplier=${formatMultiplier(s.frameGenMultiplier)} " +
+                        "source=${s.frameGenSourceFps} output=${s.frameGenOutputFps} frames=${s.frameGenGenerated} " +
+                        "error=${s.frameGenError ?: "none"}"
+                )
+                appendLine(
+                    "Tuning: boostActive=${s.boostActive} preset120Active=${s.preset120Active} " +
+                        "persistedPreset=$presetActive persistedSideEffects=$presetSideEffects " +
+                        "activePackage=${s.activePackage ?: "none"} joyosePkg=${joyose.ifEmpty { "none" }}"
+                )
+                appendLine(
+                    "FrameGen settings: targetFps=${s.settings.targetFps} " +
+                        "mode=${s.settings.interpolationMode.label} captureLongSide=${s.settings.captureLongSide} " +
+                        "hud=${s.settings.hudEnabled} strength=${s.settings.strength}"
+                )
+                appendLine()
+                appendLine("--- Shizuku ---")
+                appendLine("Installed app: ${bundle.installedVersion} (pkg found=${s.shizukuInstalled})")
+                appendLine("Binder: ${bundle.binderDiag}")
+                appendLine("Permission: ${bundle.permissionDiag}")
+                appendLine("API: ${bundle.apiDiag}")
+                appendLine("API version: ${s.shizukuVersion} · uid=${s.shizukuUid}")
+                appendLine("Provider: ${bundle.providerDiag}")
+                appendLine("Last permission request error: ${bundle.permissionError ?: "none"}")
+                appendLine()
+                appendLine("--- Shell test (echo shell_ok; id; getprop ro.build.version.release) ---")
+                appendLine(formatShellResult(bundle.shellTest))
+                appendLine()
+                appendLine("--- Direct shell (echo direct_ok; id; settings get system peak_refresh_rate) ---")
+                appendLine(formatShellResult(bundle.directShell))
+                appendLine()
+                appendLine("--- Refresh rate readback ---")
+                appendLine(bundle.refreshReadback)
+                appendLine()
+                appendLine("--- Recent activity (${s.log.size} entries) ---")
+                if (s.log.isEmpty()) appendLine("(none)") else s.log.forEach { appendLine(it) }
+            }
+            _state.update {
+                it.copy(
+                    shizukuInstalledVersion = bundle.installedVersion,
+                    shizukuBinderDiag = bundle.binderDiag,
+                    shizukuPermissionDiag = bundle.permissionDiag,
+                    shizukuApiDiag = bundle.apiDiag,
+                    shizukuProviderDiag = bundle.providerDiag,
+                    shizukuPermissionError = bundle.permissionError,
+                    shellTestResult = formatShellResult(bundle.shellTest),
+                    directShellResult = formatShellResult(bundle.directShell),
+                    diagnosticReport = report,
+                    diagnosticBusy = false
+                )
+            }
+            appendLog(
+                "Diagnostic generated · shell test exit ${bundle.shellTest.exitCode} · " +
+                    "direct shell exit ${bundle.directShell.exitCode} · binder=${bundle.alive}"
+            )
+            refreshShizuku(requestIfMissing = false)
+        }
+    }
+
+    private data class DiagBundle(
+        val alive: Boolean,
+        val installedVersion: String,
+        val binderDiag: String,
+        val permissionDiag: String,
+        val apiDiag: String,
+        val providerDiag: String,
+        val permissionError: String?,
+        val shellTest: ShellResult,
+        val directShell: ShellResult,
+        val refreshReadback: String
+    )
+
+    private data class TuningOutcome(
+        val logs: List<String>,
+        val primaryOk: Boolean,
+        val sideEffectsOk: Boolean = true
+    )
 
     private fun reloadApps() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -321,12 +553,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (profile.enableBackgroundCleanup) {
                     logs.add(describe("Background cleanup", shizuku.killBackground()))
                 }
-                logs to true
+                val applied = modeRes.exitCode == 0 || rr.exitCode == 0
+                if (!applied) {
+                    logs.add(
+                        "Profile not applied: shell commands failed " +
+                            "(game mode exit ${modeRes.exitCode}, refresh exit ${rr.exitCode})"
+                    )
+                }
+                logs to applied
             }
             result.first.forEach { appendLog(it) }
             val applied = result.second
             _state.update {
-                it.copy(busy = false, boostActive = if (applied) true else it.boostActive)
+                it.copy(busy = false, boostActive = applied)
             }
         }
     }
@@ -342,28 +581,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 if (!shizuku.hasPermission()) {
-                    return@withContext listOf("Shizuku permission not granted") to false
+                    return@withContext TuningOutcome(
+                        listOf("Shizuku permission not granted — reset not attempted"),
+                        primaryOk = false
+                    )
                 }
                 val out = ArrayList<String>()
-                out.add(describe("Reset game mode", shizuku.resetGameMode(target)))
+                val gameReset = shizuku.resetGameMode(target)
+                out.add(describe("Reset game mode", gameReset))
                 out.add(describe("Release HyperOS joyose override", shizuku.setXiaomiGameRefresh(null, 0)))
-                out.add(describe("Reset refresh rate", shizuku.resetRefreshRate()))
+                val rrReset = shizuku.resetRefreshRate()
+                out.add(describe("Reset refresh rate", rrReset))
                 out.add("Refresh readback after reset: ${shizuku.refreshReadback()}")
+                var sideOk = true
                 if (presetEffects) {
-                    out.add(describe("Reset overlay touch pass-through", shizuku.setOverlayTouchPassThrough(false)))
-                    out.add(describe("Reset sustained performance", shizuku.setFixedPerformance(false)))
-                    out.add(describe("Reset animation scales", shizuku.setAnimationScales(1.0f)))
+                    val touch = shizuku.setOverlayTouchPassThrough(false)
+                    out.add(describe("Reset overlay touch pass-through", touch))
+                    val perf = shizuku.setFixedPerformance(false)
+                    out.add(describe("Reset sustained performance", perf))
+                    val anim = shizuku.setAnimationScales(1.0f)
+                    out.add(describe("Reset animation scales", anim))
+                    sideOk = touch.exitCode == 0 && perf.exitCode == 0 && anim.exitCode == 0
                 }
-                out to true
+                val primaryOk = gameReset.exitCode == 0 || rrReset.exitCode == 0
+                if (!primaryOk) {
+                    out.add(
+                        "Reset did not complete: primary commands failed " +
+                            "(game mode exit ${gameReset.exitCode}, refresh exit ${rrReset.exitCode})"
+                    )
+                } else if (!sideOk) {
+                    out.add("Preset side-effect reset incomplete — preset flag kept")
+                }
+                TuningOutcome(out, primaryOk, sideOk)
             }
-            result.first.forEach { appendLog(it) }
-            if (result.second) {
-                tuningPrefs.edit()
-                    .putBoolean(KEY_PRESET_ACTIVE, false)
-                    .putBoolean(KEY_PRESET_SIDE_EFFECTS, false)
-                    .apply()
+            result.logs.forEach { appendLog(it) }
+            if (result.primaryOk) {
+                if (result.sideEffectsOk) {
+                    tuningPrefs.edit()
+                        .putBoolean(KEY_PRESET_ACTIVE, false)
+                        .putBoolean(KEY_PRESET_SIDE_EFFECTS, false)
+                        .apply()
+                }
                 _state.update {
-                    it.copy(boostActive = false, preset120Active = false)
+                    it.copy(
+                        boostActive = false,
+                        preset120Active = if (result.sideEffectsOk) false else it.preset120Active
+                    )
                 }
             }
         }
@@ -378,57 +641,74 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val pkg = _state.value.activePackage
             val result = withContext(Dispatchers.IO) {
                 if (!shizuku.hasPermission()) {
-                    return@withContext listOf("120 FPS mode needs Shizuku permission — grant it first") to false
-                }
-                prefs.setTargetFps(120)
-                if (s.interpolationMode == InterpolationMode.OFF) {
-                    prefs.setInterpolationMode(InterpolationMode.X2)
+                    return@withContext TuningOutcome(
+                        listOf("120 FPS mode needs Shizuku permission — grant it first"),
+                        primaryOk = false
+                    )
                 }
                 val out = ArrayList<String>()
-                out.add(
-                    describe(
-                        "120 FPS · Overlay/capture appops",
-                        shizuku.applyOverlayPermissions()
-                    )
-                )
+                val appops = shizuku.applyOverlayPermissions()
+                out.add(describe("120 FPS · Overlay/capture appops", appops))
                 val rr = shizuku.setRefreshRate(120)
                 out.add(describe("120 FPS · Force 120 Hz", rr))
-                if (pkg != null) {
-                    out.add(
-                        describe(
-                            "120 FPS · HyperOS joyose override",
-                            shizuku.setXiaomiGameRefresh(pkg, 120)
-                        )
-                    )
-                }
-                out.add(
-                    describe(
-                        "120 FPS · Overlay touch pass-through",
-                        shizuku.setOverlayTouchPassThrough(true)
-                    )
-                )
+                val joyose = if (pkg != null) {
+                    shizuku.setXiaomiGameRefresh(pkg, 120).also {
+                        out.add(describe("120 FPS · HyperOS joyose override", it))
+                    }
+                } else null
+                val touch = shizuku.setOverlayTouchPassThrough(true)
+                out.add(describe("120 FPS · Overlay touch pass-through", touch))
                 out.add("120 FPS · Refresh readback: ${shizuku.refreshReadback()}")
-                out.add(describe("120 FPS · Sustained performance", shizuku.setFixedPerformance(true)))
-                out.add(describe("120 FPS · Animation scales 0.5×", shizuku.setAnimationScales(0.5f)))
-                if (pkg != null) {
-                    out.add(
-                        describe(
-                            "120 FPS · Game mode Performance + 120fps",
-                            shizuku.setGameMode(pkg, GameMode.PERFORMANCE.apiValue, 120, null)
-                        )
-                    )
+                val perf = shizuku.setFixedPerformance(true)
+                out.add(describe("120 FPS · Sustained performance", perf))
+                val anim = shizuku.setAnimationScales(0.5f)
+                out.add(describe("120 FPS · Animation scales 0.5×", anim))
+                val gameMode = if (pkg != null) {
+                    shizuku.setGameMode(pkg, GameMode.PERFORMANCE.apiValue, 120, null).also {
+                        out.add(describe("120 FPS · Game mode Performance + 120fps", it))
+                    }
                 } else {
                     out.add("120 FPS · No active game — apply a game profile in Games to attach Game Mode 120fps")
+                    null
                 }
                 out.add(describe("120 FPS · Background cleanup", shizuku.killBackground()))
-                out.add("120 FPS · Frame Gen defaults set to 120 Hz target + 2× (60→120)")
-                out to true
+                val coreOk = rr.exitCode == 0 &&
+                    (joyose == null || joyose.exitCode == 0) &&
+                    (gameMode == null || gameMode.exitCode == 0)
+                var sideOk = true
+                if (coreOk) {
+                    prefs.setTargetFps(120)
+                    if (s.interpolationMode == InterpolationMode.OFF) {
+                        prefs.setInterpolationMode(InterpolationMode.X2)
+                    }
+                    out.add("120 FPS · Frame Gen defaults set to 120 Hz target + 2× (60→120)")
+                    val partial = listOf(
+                        "appops" to appops.exitCode,
+                        "touch" to touch.exitCode,
+                        "performance" to perf.exitCode,
+                        "animation" to anim.exitCode
+                    ).filter { it.second != 0 }
+                    if (partial.isNotEmpty()) {
+                        sideOk = false
+                        out.add(
+                            "120 FPS · Partial: side-effect commands failed (" +
+                                partial.joinToString(", ") { "${it.first}=${it.second}" } + ")"
+                        )
+                    }
+                } else {
+                    out.add(
+                        "120 FPS mode not applied: shell commands failed " +
+                            "(refresh=${rr.exitCode}, joyose=${joyose?.exitCode ?: "n/a"}, " +
+                            "gameMode=${gameMode?.exitCode ?: "n/a"})"
+                    )
+                }
+                TuningOutcome(out, coreOk, sideOk)
             }
-            result.first.forEach { appendLog(it) }
-            if (result.second) {
+            result.logs.forEach { appendLog(it) }
+            if (result.primaryOk) {
                 tuningPrefs.edit()
                     .putBoolean(KEY_PRESET_ACTIVE, true)
-                    .putBoolean(KEY_PRESET_SIDE_EFFECTS, true)
+                    .putBoolean(KEY_PRESET_SIDE_EFFECTS, result.sideEffectsOk)
                     .apply()
                 _state.update { it.copy(busy = false, preset120Active = true) }
             } else {
@@ -443,27 +723,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val pkg = _state.value.activePackage
             val result = withContext(Dispatchers.IO) {
                 if (!shizuku.hasPermission()) {
-                    return@withContext listOf("120 FPS mode reset needs Shizuku permission") to false
+                    return@withContext TuningOutcome(
+                        listOf("120 FPS mode reset needs Shizuku permission"),
+                        primaryOk = false
+                    )
                 }
                 val out = ArrayList<String>()
-                if (pkg != null) {
-                    out.add(describe("Reset game mode", shizuku.resetGameMode(pkg)))
-                }
+                val gameReset = if (pkg != null) {
+                    shizuku.resetGameMode(pkg).also { out.add(describe("Reset game mode", it)) }
+                } else null
                 out.add(describe("Release HyperOS joyose override", shizuku.setXiaomiGameRefresh(null, 0)))
-                out.add(describe("Reset refresh rate", shizuku.resetRefreshRate()))
+                val rrReset = shizuku.resetRefreshRate()
+                out.add(describe("Reset refresh rate", rrReset))
                 out.add("Refresh readback after reset: ${shizuku.refreshReadback()}")
-                out.add(describe("Reset overlay touch pass-through", shizuku.setOverlayTouchPassThrough(false)))
-                out.add(describe("Reset sustained performance", shizuku.setFixedPerformance(false)))
-                out.add(describe("Reset animation scales", shizuku.setAnimationScales(1.0f)))
-                out to true
+                val touch = shizuku.setOverlayTouchPassThrough(false)
+                out.add(describe("Reset overlay touch pass-through", touch))
+                val perf = shizuku.setFixedPerformance(false)
+                out.add(describe("Reset sustained performance", perf))
+                val anim = shizuku.setAnimationScales(1.0f)
+                out.add(describe("Reset animation scales", anim))
+                val primaryOk = rrReset.exitCode == 0 || (gameReset != null && gameReset.exitCode == 0)
+                val sideOk = touch.exitCode == 0 && perf.exitCode == 0 && anim.exitCode == 0
+                if (!primaryOk) {
+                    out.add(
+                        "120 FPS reset did not complete: reset commands failed " +
+                            "(refresh=${rrReset.exitCode}, gameMode=${gameReset?.exitCode ?: "n/a"})"
+                    )
+                } else if (!sideOk) {
+                    out.add(
+                        "120 FPS reset partially completed: side-effect resets failed " +
+                            "(touch=${touch.exitCode}, perf=${perf.exitCode}, anim=${anim.exitCode})"
+                    )
+                }
+                TuningOutcome(out, primaryOk, sideOk)
             }
-            result.first.forEach { appendLog(it) }
-            if (result.second) {
-                tuningPrefs.edit()
-                    .putBoolean(KEY_PRESET_ACTIVE, false)
-                    .putBoolean(KEY_PRESET_SIDE_EFFECTS, false)
-                    .apply()
-                _state.update { it.copy(busy = false, preset120Active = false, boostActive = false) }
+            result.logs.forEach { appendLog(it) }
+            if (result.primaryOk) {
+                if (result.sideEffectsOk) {
+                    tuningPrefs.edit()
+                        .putBoolean(KEY_PRESET_ACTIVE, false)
+                        .putBoolean(KEY_PRESET_SIDE_EFFECTS, false)
+                        .apply()
+                }
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        boostActive = false,
+                        preset120Active = if (result.sideEffectsOk) false else it.preset120Active
+                    )
+                }
             } else {
                 _state.update { it.copy(busy = false) }
             }

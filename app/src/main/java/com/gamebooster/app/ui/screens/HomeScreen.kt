@@ -1,5 +1,8 @@
 package com.gamebooster.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,6 +31,7 @@ import com.gamebooster.app.UiState
 import com.gamebooster.app.ui.components.GhostButton
 import com.gamebooster.app.ui.components.GlassCard
 import com.gamebooster.app.ui.components.InfoLine
+import com.gamebooster.app.ui.components.MonoBlock
 import com.gamebooster.app.ui.components.PageHeader
 import com.gamebooster.app.ui.components.PrimaryButton
 import com.gamebooster.app.ui.components.SectionTitle
@@ -50,6 +55,8 @@ fun HomeScreen(
     onRequestShizuku: () -> Unit
 ) {
     val scroll = rememberScrollState()
+    val context = LocalContext.current
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -275,14 +282,26 @@ fun HomeScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        // Shizuku status
-        GlassCard {
+        // Shizuku status + diagnostics
+        GlassCard(accent = if (state.shizukuGranted) NeonGreen else NeonAmber) {
             SectionTitle("Shizuku")
             InfoLine("Installed", if (state.shizukuInstalled) "yes" else "no", if (state.shizukuInstalled) NeonGreen else NeonRed)
+            InfoLine("Installed app", state.shizukuInstalledVersion.ifBlank { "—" })
             InfoLine("Binder alive", if (state.shizukuBinderAlive) "yes" else "no", if (state.shizukuBinderAlive) NeonGreen else NeonAmber)
             InfoLine("Permission", if (state.shizukuGranted) "granted" else "not granted", if (state.shizukuGranted) NeonGreen else NeonAmber)
             InfoLine("Version", state.shizukuVersion)
             InfoLine("Shell uid", if (state.shizukuUid >= 0) state.shizukuUid.toString() else "—")
+            Spacer(Modifier.height(4.dp))
+            MonoBlock(
+                buildString {
+                    appendLine("Binder: ${state.shizukuBinderDiag.ifBlank { "—" }}")
+                    appendLine("Permission: ${state.shizukuPermissionDiag.ifBlank { "—" }}")
+                    appendLine("API: ${state.shizukuApiDiag.ifBlank { "—" }}")
+                    appendLine("Provider: ${state.shizukuProviderDiag.ifBlank { "—" }}")
+                    state.shizukuPermissionError?.let { appendLine("Last permission error: $it") }
+                    append("Shell test: ${state.shellTestResult ?: "not run"}")
+                }
+            )
             if (!state.shizukuGranted) {
                 Spacer(Modifier.height(8.dp))
                 if (state.shizukuBinderAlive) {
@@ -300,6 +319,42 @@ fun HomeScreen(
                         lineHeight = 17.sp
                     )
                 }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostButton(
+                    text = "Test shell",
+                    onClick = { viewModel.runShellTest() },
+                    enabled = !state.diagnosticBusy,
+                    modifier = Modifier.weight(1f)
+                )
+                GhostButton(
+                    text = "Direct shell",
+                    onClick = { viewModel.runDirectShell() },
+                    enabled = !state.diagnosticBusy,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton(
+                    text = if (state.diagnosticBusy) "Running…" else "Generate diagnostic",
+                    onClick = { viewModel.generateDiagnostic() },
+                    enabled = !state.diagnosticBusy,
+                    modifier = Modifier.weight(1f)
+                )
+                GhostButton(
+                    text = "Copy report",
+                    onClick = {
+                        val report = state.diagnosticReport
+                        if (report.isNotEmpty() && clipboard != null) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("GameBooster diagnostic", report))
+                            Toast.makeText(context, "Diagnostic report copied", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    enabled = state.diagnosticReport.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 

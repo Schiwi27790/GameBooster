@@ -274,6 +274,22 @@ fun ToggleLine(
 }
 
 @Composable
+fun MonoBlock(
+    text: String,
+    color: Color = Color(0xFFD6DADD),
+    modifier: Modifier = Modifier
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
+        fontFamily = FontFamily.Monospace,
+        modifier = modifier.fillMaxWidth().padding(vertical = 2.dp)
+    )
+}
+
+@Composable
 fun InfoLine(label: String, value: String, valueColor: Color = Color.White) {
     Row(
         modifier = Modifier

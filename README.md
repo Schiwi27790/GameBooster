@@ -43,7 +43,19 @@ Requirements: JDK 17, Android SDK (platform 34, build-tools 34.0.0), Rust toolch
 # APK -> app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The native Rust/Vulkan engine lives in `native/framegen/`.
+The native Rust/Vulkan engine lives in `native/framegen/`. After changing it:
+
+```bash
+cd native/framegen && cargo build --release --target aarch64-linux-android
+cp target/aarch64-linux-android/release/libframegen.so ../../app/src/main/jniLibs/arm64-v8a/
+```
+
+## For AI contributors
+
+Read [docs/AI-HANDOFF.md](docs/AI-HANDOFF.md) before changing frame-generation or Shizuku code —
+it documents the debugging history (Shizuku provider wiring, the landscape capture double-swap,
+Vulkan pre-transform), the on-device diagnostics workflow, environment constraints (developed
+in Termux, no adb), and the native rebuild steps.
 
 ## Honest limits
 

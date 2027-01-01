@@ -56,6 +56,9 @@ class FrameGenService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListenerRegistered = false
+    private var lastRotation = -1
 
     private var frameThread: HandlerThread? = null
     private var frameHandler: Handler? = null
@@ -67,17 +70,33 @@ class FrameGenService : Service() {
     private val nativeLock = Any()
     @Volatile private var nativeReady = false
     @Volatile private var nativeInitedForSize: Long = 0L
+    @Volatile private var nativeInitedCaptureKey: Long = 0L
 
     @Volatile private var captureW = 720
     @Volatile private var captureH = 1280
+    private var captureMaxLongSide = 1280
     @Volatile private var multiplier = 2f
     @Volatile private var strength = 1.0f
     @Volatile private var targetFps = 120
     @Volatile private var hudEnabled = true
     @Volatile private var running = false
 
-    private var frameBuffer: ByteBuffer? = null
-    private var rowBuffer: ByteArray? = null
+    /**
+     * Immutable capture-buffer snapshot (buffer + dimensions), replaced
+     * atomically under [bufferLock] so the frame thread never mixes a new
+     * buffer with old dimensions (or vice versa) mid-frame.
+     */
+    private class CaptureBuffer(
+        val buffer: ByteBuffer,
+        val width: Int,
+        val height: Int
+    ) {
+        // Scratch for strided row copies; only the single frame thread writes it.
+        var rowScratch: ByteArray? = null
+    }
+
+    private val bufferLock = Any()
+    @Volatile private var capture: CaptureBuffer? = null
 
     // Frame pacing state: source frames arrive on the frame thread, render
     // ticks run on the Choreographer thread.
@@ -125,6 +144,15 @@ class FrameGenService : Service() {
         }
     }
 
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            handleDisplayChange()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -153,7 +181,8 @@ class FrameGenService : Service() {
                 strength = intent.getFloatExtra(EXTRA_STRENGTH, 1.0f).coerceIn(0f, 2f)
                 targetFps = intent.getIntExtra(EXTRA_TARGET_FPS, 120).coerceIn(30, 240)
                 hudEnabled = intent.getBooleanExtra(EXTRA_HUD, true)
-                val maxLongSide = intent.getIntExtra(EXTRA_MAX_LONG_SIDE, 1280)
+                captureMaxLongSide = intent.getIntExtra(EXTRA_MAX_LONG_SIDE, 1280).coerceIn(320, 4096)
+                val maxLongSide = captureMaxLongSide
 
                 if (resultData == null) {
                     fail("Missing screen capture permission result")
@@ -201,25 +230,13 @@ class FrameGenService : Service() {
             }
             mediaProjection = projection
 
-            // Capture size: real display size scaled down to maxLongSide, even dimensions.
-            val display = SystemMonitorCompat.display(this)
-            val metrics = DisplayMetrics()
-            if (display != null) {
-                @Suppress("DEPRECATION")
-                display.getRealMetrics(metrics)
-            } else {
-                metrics.widthPixels = 1080
-                metrics.heightPixels = 1920
-            }
-            val sw = max(2, metrics.widthPixels)
-            val sh = max(2, metrics.heightPixels)
-            val longSide = max(sw, sh)
-            val scale = min(1f, maxLongSide.toFloat() / longSide.toFloat())
-            captureW = evenAtLeast2((sw * scale).toInt())
-            captureH = evenAtLeast2((sh * scale).toInt())
-
-            frameBuffer = ByteBuffer.allocateDirect(captureW * captureH * 4)
-            rowBuffer = null
+            // Capture size follows the current display rotation so landscape
+            // games (e.g. CoD Mobile) are captured landscape, not sideways.
+            val (cw, ch) = computeCaptureSize(maxLongSide)
+            captureW = cw
+            captureH = ch
+            allocateBuffers()
+            lastRotation = SystemMonitorCompat.display(this)?.rotation ?: 0
 
             synchronized(paceLock) {
                 lastSourceNs = 0L
@@ -239,23 +256,8 @@ class FrameGenService : Service() {
             // Overlay surface + HUD first, so the overlay is ready when frames arrive.
             addOverlay()
 
-            val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 3)
-            imageReader = reader
-            reader.setOnImageAvailableListener({ r -> onFrameAvailable(r) }, frameHandler)
-
             projection.registerCallback(projectionCallback, mainHandler)
-
-            val dpi = resources.displayMetrics.densityDpi
-            virtualDisplay = projection.createVirtualDisplay(
-                "GameBoosterFrameGen",
-                captureW,
-                captureH,
-                dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                frameHandler
-            )
+            setupCapturePipeline(projection)
 
             synchronized(statsLock) {
                 sourceFrames = 0
@@ -267,6 +269,7 @@ class FrameGenService : Service() {
                 droppedBeforeInit = 0
             }
             running = true
+            registerDisplayListener()
             FrameGenState.running.value = true
             FrameGenState.multiplier.value = multiplier
             FrameGenState.status.value = "Starting capture…"
@@ -289,6 +292,116 @@ class FrameGenService : Service() {
             }
         } catch (t: Throwable) {
             fail("Frame gen failed to start: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Computes the capture resolution from the current display orientation:
+     * long side clamped to [maxLongSide], even dimensions. Falls back to
+     * 1080x1920 when the display is unavailable.
+     *
+     * Display.getRealMetrics() already returns dimensions adjusted for the
+     * current rotation (landscape → wide bounds), so no manual swap here:
+     * double-swapping captured portrait frames for landscape games and made
+     * the overlay render vertically.
+     */
+    private fun computeCaptureSize(maxLongSide: Int): Pair<Int, Int> {
+        val display = SystemMonitorCompat.display(this)
+        val metrics = DisplayMetrics()
+        if (display != null) {
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+        } else {
+            metrics.widthPixels = 1080
+            metrics.heightPixels = 1920
+        }
+        val sw = max(2, metrics.widthPixels)
+        val sh = max(2, metrics.heightPixels)
+        val longSide = max(sw, sh)
+        val scale = min(1f, maxLongSide.toFloat() / longSide.toFloat())
+        return evenAtLeast2((sw * scale).toInt()) to evenAtLeast2((sh * scale).toInt())
+    }
+
+    private fun allocateBuffers() {
+        synchronized(bufferLock) {
+            capture = CaptureBuffer(
+                ByteBuffer.allocateDirect(captureW * captureH * 4),
+                captureW,
+                captureH
+            )
+        }
+    }
+
+    private fun setupCapturePipeline(projection: MediaProjection) {
+        try { virtualDisplay?.release() } catch (_: Throwable) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Throwable) {}
+        imageReader = null
+
+        val handler = frameHandler ?: throw IllegalStateException("Frame handler not ready")
+        val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 3)
+        imageReader = reader
+        reader.setOnImageAvailableListener({ r -> onFrameAvailable(r) }, handler)
+
+        val dpi = resources.displayMetrics.densityDpi
+        virtualDisplay = projection.createVirtualDisplay(
+            "GameBoosterFrameGen",
+            captureW,
+            captureH,
+            dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            handler
+        )
+    }
+
+    private fun registerDisplayListener() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        displayManager = dm
+        if (dm == null) return
+        try {
+            dm.registerDisplayListener(displayListener, mainHandler)
+            displayListenerRegistered = true
+        } catch (_: Throwable) {
+            displayListenerRegistered = false
+        }
+    }
+
+    private fun handleDisplayChange() {
+        if (!running) return
+        val rotation = SystemMonitorCompat.display(this)?.rotation ?: 0
+        if (rotation == lastRotation) return
+        lastRotation = rotation
+        val (newW, newH) = computeCaptureSize(captureMaxLongSide)
+        if (newW == captureW && newH == captureH) return
+        val projection = mediaProjection ?: return
+        // Destroy the old native engine before changing capture size so stale
+        // frames are never pushed with mismatched dimensions.
+        synchronized(nativeLock) {
+            if (nativeReady) {
+                try { NativeFrameGen.nativeDestroy() } catch (_: Throwable) {}
+            }
+            nativeReady = false
+            nativeInitedForSize = 0L
+            nativeInitedCaptureKey = 0L
+        }
+        captureW = newW
+        captureH = newH
+        allocateBuffers()
+        // Old frames and pacing no longer match the new capture size.
+        synchronized(paceLock) {
+            lastSourceNs = 0L
+            frameSeq = 0L
+            lastRenderedSeq = -1L
+            lastRenderedRaw = false
+            lastPresentNs = 0L
+        }
+        try {
+            setupCapturePipeline(projection)
+            addOverlay()
+        } catch (t: Throwable) {
+            recordError("Rotation rebuild failed: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
@@ -358,6 +471,7 @@ class FrameGenService : Service() {
                     }
                     nativeReady = false
                     nativeInitedForSize = 0L
+                    nativeInitedCaptureKey = 0L
                 }
             }
         })
@@ -374,22 +488,26 @@ class FrameGenService : Service() {
     }
 
     private fun initNativeForSurface(holder: SurfaceHolder, width: Int, height: Int) {
-        val key = (width.toLong() shl 32) or (height.toLong() and 0xFFFFFFFFL)
+        val viewKey = (width.toLong() shl 32) or (height.toLong() and 0xFFFFFFFFL)
+        val capW = captureW
+        val capH = captureH
+        val capKey = (capW.toLong() shl 32) or (capH.toLong() and 0xFFFFFFFFL)
         synchronized(nativeLock) {
-            if (nativeReady && nativeInitedForSize == key) return
+            if (nativeReady && nativeInitedForSize == viewKey && nativeInitedCaptureKey == capKey) return
             if (nativeReady) {
                 try { NativeFrameGen.nativeDestroy() } catch (_: Throwable) {}
                 nativeReady = false
             }
             val result = try {
-                NativeFrameGen.nativeInit(holder.surface, width, height, captureW, captureH)
+                NativeFrameGen.nativeInit(holder.surface, width, height, capW, capH)
             } catch (t: Throwable) {
                 FrameGenState.error.value = "Native init error: ${t.message}"
                 -99
             }
             if (result == 0) {
                 nativeReady = true
-                nativeInitedForSize = key
+                nativeInitedForSize = viewKey
+                nativeInitedCaptureKey = capKey
                 FrameGenState.engineVersion.value = try {
                     NativeFrameGen.nativeVersion() ?: "framegen-vulkan"
                 } catch (_: Throwable) {
@@ -419,18 +537,23 @@ class FrameGenService : Service() {
                 synchronized(statsLock) { droppedBeforeInit++ }
                 return
             }
-            val dst = frameBuffer ?: return
+            val cap = capture ?: return
+            val dst = cap.buffer
+            // A stale ImageReader can still deliver old-size frames right after
+            // a rotation rebuild; skip them so they are never pushed with the
+            // new snapshot's dimensions.
+            if (image.width != cap.width || image.height != cap.height) return
             val plane = image.planes[0]
             val buffer = plane.buffer
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-            val rowBytes = captureW * 4
+            val rowBytes = cap.width * 4
             val limit = buffer.limit()
             dst.clear()
 
             if (pixelStride == 4 && rowStride >= rowBytes) {
-                val row = rowBuffer ?: ByteArray(rowBytes).also { rowBuffer = it }
-                for (y in 0 until captureH) {
+                val row = cap.rowScratch ?: ByteArray(rowBytes).also { cap.rowScratch = it }
+                for (y in 0 until cap.height) {
                     val start = y * rowStride
                     if (start + rowBytes <= limit) {
                         buffer.position(start)
@@ -443,8 +566,8 @@ class FrameGenService : Service() {
                 }
             } else {
                 // Unusual RGBA packing (interleaved padding): per-pixel fallback.
-                for (y in 0 until captureH) {
-                    for (x in 0 until captureW) {
+                for (y in 0 until cap.height) {
+                    for (x in 0 until cap.width) {
                         val p = y * rowStride + x * pixelStride
                         if (p + 2 < limit) {
                             dst.put(buffer.get(p))
@@ -504,15 +627,21 @@ class FrameGenService : Service() {
         }
         if (seq == 0L || last == 0L) return
         val nowNs = System.nanoTime()
-        // Pace presentation to the requested output rate (never above panel vsync).
+        // Pace presentation to the requested output rate (never above panel
+        // vsync). Pace state is read and written under paceLock so the frame
+        // thread and presenter never race on it.
         val targetIntervalNs = 1_000_000_000L / targetFps.coerceIn(30, 240)
-        if (lastPresentNs != 0L && nowNs - lastPresentNs < (targetIntervalNs * 0.9).toLong()) return
         val elapsed = (nowNs - last).coerceAtLeast(0L)
         val phase = (elapsed.toDouble() / interval.coerceAtLeast(4_000_000L).toDouble())
             .coerceIn(0.0, 1.0)
             .toFloat()
         val raw = phase >= 0.995f
-        if (seq == lastRenderedSeq && raw && lastRenderedRaw) return
+        val skip: Boolean
+        synchronized(paceLock) {
+            skip = (lastPresentNs != 0L && nowNs - lastPresentNs < (targetIntervalNs * 0.9).toLong()) ||
+                (seq == lastRenderedSeq && raw && lastRenderedRaw)
+        }
+        if (skip) return
 
         val pushed = synchronized(nativeLock) {
             if (!nativeReady) return
@@ -522,9 +651,11 @@ class FrameGenService : Service() {
             recordError("render failed ($pushed): ${safeLastError()}")
             return
         }
-        lastRenderedSeq = seq
-        lastRenderedRaw = raw
-        lastPresentNs = nowNs
+        synchronized(paceLock) {
+            lastRenderedSeq = seq
+            lastRenderedRaw = raw
+            lastPresentNs = nowNs
+        }
         synchronized(statsLock) { presentedFrames++ }
     }
 
@@ -654,6 +785,13 @@ class FrameGenService : Service() {
         running = false
         mainHandler.removeCallbacks(hudRunnable)
 
+        if (displayListenerRegistered) {
+            try { displayManager?.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
+        }
+        displayListenerRegistered = false
+        displayManager = null
+        lastRotation = -1
+
         renderThread?.let { thread ->
             try { thread.quitSafely() } catch (_: Throwable) {}
         }
@@ -667,6 +805,7 @@ class FrameGenService : Service() {
             }
             nativeReady = false
             nativeInitedForSize = 0L
+            nativeInitedCaptureKey = 0L
         }
         removeOverlay()
 
@@ -683,8 +822,7 @@ class FrameGenService : Service() {
         }
         frameThread = null
         frameHandler = null
-        frameBuffer = null
-        rowBuffer = null
+        capture = null
         synchronized(paceLock) {
             lastSourceNs = 0L
             frameSeq = 0L
