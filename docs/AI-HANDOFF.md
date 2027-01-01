@@ -191,3 +191,27 @@ resets all pace state (frameSeq, lastSourceNs, rendered-seq, present time) after
   written into the screens — keep them.
 - Cache cleaning only touches safely recoverable paths. No analytics/ads/tracking deps.
 - Don't commit `local.properties`, APKs, or keystores.
+
+### Update 2027-01-01, v1.1.2 — deep-scan fixes (black overlay)
+
+Deep scan of all ~7.6k lines found three engine defects behind the persistent black
+overlay ("2 layers, only black"):
+
+1. **No swapchain recreation on `ERROR_OUT_OF_DATE`.** If the overlay window was
+   resized by the system outside our rotation path, every `render()` failed forever
+   and the overlay stayed on the cleared black frame. Native now returns `-5` for
+   out-of-date; Kotlin `rebuildNativeEngine()` re-inits the engine on the current
+   surface (proven path) instead of retrying a dead swapchain.
+2. **Static-only viewport.** The pipeline's dynamic VIEWPORT state was created and
+   discarded (`let _ = dynamic_state;`). Any extent change without full re-init left
+   a stale viewport. Pipeline now declares dynamic VIEWPORT+SCISSOR and render sets
+   both after `cmd_bind_pipeline` (binding resets dynamic state — order matters).
+3. **First-frame barrier old-layout** claimed `SHADER_READ_ONLY` for textures created
+   `UNDEFINED`; now `UNDEFINED`/`TOP_OF_PIPE`/empty access (correct per spec).
+
+Also confirmed sound: staging copy sizes, fence ordering (upload waits render+upload,
+render waits render+upload), per-image descriptor sets pointing at prev/curr views,
+CLAMP_TO_EDGE linear sampler, fullscreen triangle winding (cull off), shader `.spv`
+blobs present and current, Gradle auto-copies the Rust `.so` from `target/` at preBuild.
+Known cosmetic leftovers: first-frame transition claims fixed; `stamp_buffer` unused;
+release build minifies (we ship debug).

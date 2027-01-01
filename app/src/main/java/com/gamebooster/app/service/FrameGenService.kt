@@ -72,6 +72,12 @@ class FrameGenService : Service() {
     @Volatile private var nativeInitedForSize: Long = 0L
     @Volatile private var nativeInitedCaptureKey: Long = 0L
 
+    // Current overlay surface, so the engine can be re-created if the swapchain
+    // goes out of date (system resized the window outside our rotation path).
+    @Volatile private var overlayHolder: SurfaceHolder? = null
+    @Volatile private var overlayW = 0
+    @Volatile private var overlayH = 0
+
     @Volatile private var captureW = 720
     @Volatile private var captureH = 1280
     private var captureMaxLongSide = 1280
@@ -507,11 +513,16 @@ class FrameGenService : Service() {
                 // Ignore callbacks from a stale overlay that is being replaced.
                 if (surfaceView !== sv) return
                 if (width <= 0 || height <= 0) return
+                overlayHolder = holder
+                overlayW = width
+                overlayH = height
                 initNativeForSurface(holder, width, height)
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 if (surfaceView !== sv) return
+                overlayHolder = null
+                nativeReadyAtNs = 0L
                 synchronized(nativeLock) {
                     if (nativeReady) {
                         try { NativeFrameGen.nativeDestroy() } catch (_: Throwable) {}
@@ -568,6 +579,28 @@ class FrameGenService : Service() {
                 synchronized(statsLock) { lastError = text }
             }
         }
+    }
+
+    /**
+     * Re-creates the native engine on the current overlay surface. Used when
+     * the swapchain reports ERROR_OUT_OF_DATE (system resized the window
+     * outside our rotation path) — the proven re-init path, not a half-done
+     * in-place swapchain swap.
+     */
+    private fun rebuildNativeEngine() {
+        val holder = overlayHolder ?: return
+        val w = overlayW
+        val h = overlayH
+        if (w <= 0 || h <= 0) return
+        synchronized(nativeLock) {
+            if (nativeReady) {
+                try { NativeFrameGen.nativeDestroy() } catch (_: Throwable) {}
+            }
+            nativeReady = false
+            nativeInitedForSize = 0L
+            nativeInitedCaptureKey = 0L
+        }
+        initNativeForSurface(holder, w, h)
     }
 
     private fun onFrameAvailable(reader: ImageReader) {
@@ -711,6 +744,13 @@ class FrameGenService : Service() {
             if (!nativeReady) return
             NativeFrameGen.nativeRender(phase, strength)
         }
+        if (pushed == -5) {
+            // Swapchain out of date (the surface was resized outside our
+            // rotation path): re-init the engine on the current overlay
+            // surface instead of retrying a dead swapchain forever.
+            rebuildNativeEngine()
+            return
+        }
         if (pushed != 0) {
             recordError("render failed ($pushed): ${safeLastError()}")
             return
@@ -847,6 +887,9 @@ class FrameGenService : Service() {
         overlayRoot = null
         surfaceView = null
         hudView = null
+        overlayHolder = null
+        overlayW = 0
+        overlayH = 0
         if (root != null) {
             try { windowManager.removeView(root) } catch (_: Throwable) {}
         }

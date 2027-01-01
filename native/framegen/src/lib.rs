@@ -363,15 +363,17 @@ impl FrameGen {
                 vk::AccessFlags::TRANSFER_WRITE,
             );
         } else {
+            // First frame: the textures were created with UNDEFINED layout and
+            // never written, so the barrier must start from UNDEFINED.
             transition_image(
                 &self.device,
                 cmd,
                 self.tex_curr.image,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::SHADER_READ,
+                vk::AccessFlags::empty(),
                 vk::AccessFlags::TRANSFER_WRITE,
             );
         }
@@ -433,16 +435,16 @@ impl FrameGen {
                     height: h,
                     depth: 1,
                 });
-            // prev is in SHADER_READ_ONLY layout; transition for the seed copy.
+            // prev was never written (UNDEFINED); transition for the seed copy.
             transition_image(
                 &self.device,
                 cmd,
                 self.tex_prev.image,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::SHADER_READ,
+                vk::AccessFlags::empty(),
                 vk::AccessFlags::TRANSFER_WRITE,
             );
             transition_image(
@@ -552,6 +554,30 @@ impl FrameGen {
             .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
         self.device
             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+        // Dynamic viewport/scissor set AFTER pipeline binding (binding resets
+        // dynamic state): the swapchain extent can change without a full
+        // engine re-init (system window resize), so never rely on the
+        // pipeline's static viewport here.
+        self.device.cmd_set_viewport(
+            cmd,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: self.extent.width as f32,
+                height: self.extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        self.device.cmd_set_scissor(
+            cmd,
+            0,
+            &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.extent,
+            }],
+        );
         let desc_sets = [self.descriptor_sets[idx as usize]];
         self.device.cmd_bind_descriptor_sets(
             cmd,
@@ -998,14 +1024,15 @@ unsafe fn create_frame_gen(
         .blend_enable(false);
     let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
         .attachments(std::slice::from_ref(&color_blend_attachment));
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT]);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
 
     let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
         .input_assembly_state(&input_assembly)
         .viewport_state(&viewport_state)
+        .dynamic_state(&dynamic_state)
         .rasterization_state(&rasterizer)
         .multisample_state(&multisampling)
         .color_blend_state(&color_blend)
@@ -1020,7 +1047,6 @@ unsafe fn create_frame_gen(
         .ok_or_else(|| "no pipeline created".to_string())?;
     device.destroy_shader_module(vert_module, None);
     device.destroy_shader_module(frag_module, None);
-    let _ = dynamic_state;
 
     let mem_props = instance.get_physical_device_memory_properties(physical_device);
 
@@ -1393,8 +1419,12 @@ pub extern "system" fn Java_com_gamebooster_app_framegen_NativeFrameGen_nativeRe
     match unsafe { fg.render(blend, strength) } {
         Ok(()) => 0,
         Err(e) => {
+            // -5 tells the Kotlin layer the swapchain went out of date (the
+            // surface was resized outside our rotation path); it should
+            // re-init the engine instead of retrying a dead swapchain.
+            let code = if e == "swapchain out of date" { -5 } else { -4 };
             set_error(e);
-            -4
+            code
         }
     }
 }
