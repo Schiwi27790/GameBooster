@@ -118,6 +118,15 @@ class FrameGenService : Service() {
     private var lastError: String? = null
     private var droppedBeforeInit = 0
 
+    // Capture health diagnostics: brightness of the last sampled capture frame
+    // (≈0 means the capture itself is black — secure content blacked out or a
+    // capture-protected game) plus frame-arrival timing so a stalled pipeline
+    // (e.g. after rotation) is visible in the status line and reports.
+    @Volatile private var captureLuma = -1
+    @Volatile private var lastFrameArrivalNs = 0L
+    @Volatile private var nativeReadyAtNs = 0L
+    private var lumaSampleCounter = 0L
+
     private val hudRunnable = object : Runnable {
         override fun run() {
             updateHud()
@@ -268,6 +277,10 @@ class FrameGenService : Service() {
                 lastError = null
                 droppedBeforeInit = 0
             }
+            captureLuma = -1
+            lastFrameArrivalNs = 0L
+            nativeReadyAtNs = 0L
+            lumaSampleCounter = 0L
             running = true
             registerDisplayListener()
             FrameGenState.running.value = true
@@ -425,6 +438,10 @@ class FrameGenService : Service() {
             lastRenderedRaw = false
             lastPresentNs = 0L
         }
+        captureLuma = -1
+        lastFrameArrivalNs = 0L
+        nativeReadyAtNs = 0L
+        lumaSampleCounter = 0L
         try {
             rebuildCapturePipeline()
             addOverlay()
@@ -536,6 +553,7 @@ class FrameGenService : Service() {
             }
             if (result == 0) {
                 nativeReady = true
+                nativeReadyAtNs = System.nanoTime()
                 nativeInitedForSize = viewKey
                 nativeInitedCaptureKey = capKey
                 FrameGenState.engineVersion.value = try {
@@ -611,6 +629,22 @@ class FrameGenService : Service() {
                 }
             }
             dst.rewind()
+
+            // Sample brightness every ~15th frame (absolute gets, position
+            // untouched). lum≈0 means the capture is producing black frames.
+            if (lumaSampleCounter++ % 15L == 0L) {
+                var sum = 0L
+                var n = 0
+                var i = 0
+                val capLen = dst.capacity()
+                while (i < capLen) {
+                    sum += (dst.get(i).toInt() and 0xFF)
+                    n++
+                    i += 512
+                }
+                if (n > 0) captureLuma = (sum / n).toInt()
+            }
+            lastFrameArrivalNs = System.nanoTime()
 
             val pushed = synchronized(nativeLock) {
                 if (!nativeReady) return
@@ -735,10 +769,17 @@ class FrameGenService : Service() {
         FrameGenState.outputFps.value = outFps
         FrameGenState.presentedFrames.value = totalGen
         FrameGenState.error.value = err
+
+        val stallMs = when {
+            lastFrameArrivalNs != 0L -> (System.nanoTime() - lastFrameArrivalNs) / 1_000_000
+            nativeReadyAtNs != 0L -> (System.nanoTime() - nativeReadyAtNs) / 1_000_000
+            else -> -1L
+        }
         FrameGenState.status.value = when {
             err != null -> "Error: $err"
-            nativeReady -> "Running · ${captureW}×${captureH} capture"
-            else -> "Waiting for overlay surface…"
+            !nativeReady -> "Waiting for overlay surface…"
+            stallMs > 1500 -> "Capture stalled ${stallMs}ms — no frames arriving"
+            else -> "Running · ${captureW}×${captureH} · lum ${if (captureLuma >= 0) captureLuma.toString() else "…"}"
         }
         val hud = hudView ?: return
         if (!hudEnabled) {
@@ -853,6 +894,9 @@ class FrameGenService : Service() {
         frameThread = null
         frameHandler = null
         capture = null
+        captureLuma = -1
+        lastFrameArrivalNs = 0L
+        nativeReadyAtNs = 0L
         synchronized(paceLock) {
             lastSourceNs = 0L
             frameSeq = 0L
